@@ -1411,6 +1411,42 @@ textarea {
   text-transform: uppercase;
 }
 
+.board-wrap {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+}
+#arrows {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 3;
+}
+.toggle-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 14px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.toggle-row input {
+  width: 20px;
+  height: 20px;
+  accent-color: #2f7d4f;
+}
+.learn-info {
+  margin: 6px 0 0;
+  font-size: 0.82rem;
+  line-height: 1.4;
+  opacity: 0.75;
+}
+#learnReset {
+  margin-top: 8px;
+}
+
     </style>
   </head>
   <body>
@@ -1461,7 +1497,10 @@ textarea {
               <div id="meterWhite"></div>
               <span></span>
             </div>
-            <div id="board" role="group" aria-label="Schachbrett"></div>
+            <div class="board-wrap">
+              <div id="board" role="group" aria-label="Schachbrett"></div>
+              <svg id="arrows" viewBox="0 0 8 8" aria-hidden="true"></svg>
+            </div>
           </div>
           <div class="board-tools">
             <form id="moveForm" autocomplete="off">
@@ -1549,6 +1588,17 @@ textarea {
               </div>
               <input type="range" id="errors" min="0" max="100" value="40" step="1" />
               <div class="range-ends"><span>Kaum Fehler</span><span>Viele Fehler</span></div>
+              <label class="toggle-row"
+                ><input type="checkbox" id="showArrows" checked /><span>Pfeile anzeigen</span></label
+              >
+              <label class="toggle-row"
+                ><input type="checkbox" id="learnOn" /><span>Learn</span></label
+              >
+              <p class="learn-info" id="learnInfo">
+                Lernt aus Zügen, die du selbst eingibst – nicht aus Zügen, die du über einen
+                Vorschlag spielst.
+              </p>
+              <button type="button" class="more" id="learnReset" hidden>Gelerntes zurücksetzen</button>
             </div>
           </section>
         </aside>
@@ -6246,6 +6296,53 @@ function styleBias(c, style) {
       return 0;
   }
 }
+/* "Learn": ein kleines Softmax-Modell über Zugmerkmale, das aus tatsächlich gespielten
+   Zügen lernt. Die Gewichte verschieben nur die Wahrscheinlichkeiten der Kandidaten. */
+const learnKeys = [
+  'check', 'capture', 'attack', 'center', 'development', 'castle', 'quiet', 'recapture',
+  'rescue', 'defended', 'sacrifice', 'pawn', 'knight', 'bishop', 'rook', 'queen', 'king',
+  'top', 'precision',
+];
+function newProfile() {
+  return { n: 0, w: learnKeys.map(() => 0) };
+}
+function validProfile(p) {
+  return (
+    p && Number.isFinite(p.n) && Array.isArray(p.w) && p.w.length === learnKeys.length &&
+    p.w.every(Number.isFinite)
+  );
+}
+function learnFeatures(c, isTop, loss, temperature) {
+  const t = c.move.piece;
+  return [
+    Number(c.check), Number(c.capture), c.attack / 3, Math.min(c.center, 2) / 2,
+    Number(c.development), Number(c.castle), Number(c.quiet), Number(c.recapture),
+    Number(c.rescue), Number(c.defended), Number(c.sacrifice), Number(t === 'p'),
+    Number(t === 'n'), Number(t === 'b'), Number(t === 'r'), Number(t === 'q'),
+    Number(t === 'k'), Number(isTop), -Math.min(Math.max(loss, 0) / temperature, 6) / 2,
+  ];
+}
+function learnedBias(profile, x) {
+  if (!profile) return 0;
+  const confidence = Math.min(1, profile.n / 12);
+  return confidence * x.reduce((sum, v, i) => sum + v * profile.w[i], 0);
+}
+function learnFromMove(model, code, profile) {
+  if (!model || model.trivial || model.moves.length < 2) return null;
+  const k = model.moves.findIndex((c) => c.code === code);
+  if (k < 0) return null;
+  const logits = model.moves.map((c) => c.baseLogit),
+    top = Math.max(...logits),
+    ex = logits.map((l) => Math.exp(l - top)),
+    total = ex.reduce((a, b) => a + b, 0),
+    p = ex.map((v) => v / total);
+  const lr = Math.max(0.1, 0.5 / Math.sqrt(1 + profile.n / 15));
+  const w = profile.w.map((old, f) => {
+    const expected = model.moves.reduce((sum, c, i) => sum + p[i] * c.features[f], 0);
+    return clamp(old * (1 - lr * 0.02) + lr * (model.moves[k].features[f] - expected), -1.5, 1.5);
+  });
+  return { n: profile.n + 1, w };
+}
 function explanation(c) {
   const m = c.move,
     name = pieceNames[m.piece],
@@ -6395,14 +6492,15 @@ function evaluateCandidates(result, fen, legal, previous, settings) {
     // A returned limited-strength bestmove is one prior. Ordered MultiPV
     // evaluations remain independent of Stockfish's internal final choice.
     const enginePrior = c.code === result.pick ? 0.45 + 0.3 * weakness : 0;
-    c.logit =
-      loss > maxLoss
-        ? -Infinity
-        : -loss / temperature +
-          0.88 * styleBias(c, settings.style) +
-          enginePrior +
-          (c.familiar ? 0.48 : 0) -
-          oversight;
+    c.features = learnFeatures(c, c === best, loss, temperature);
+    c.baseLogit =
+      -loss / temperature +
+      0.88 * styleBias(c, settings.style) +
+      enginePrior +
+      (c.familiar ? 0.48 : 0) -
+      oversight +
+      learnedBias(settings.learn, c.features);
+    c.logit = loss > maxLoss ? -Infinity : c.baseLogit;
     const thought = 0.8 + complexity * 21 + c.depthNeed * 8 + (c.sacrifice ? 5 : 0);
     const easyHere = c.only || mates.includes(c) || c === obviousRecap;
     const thinking = easyHere
@@ -6428,7 +6526,7 @@ function evaluateCandidates(result, fen, legal, previous, settings) {
   moves.forEach((c, i) => {
     c.probability = ((1 - share) * weights[i]) / sum + (easy.includes(c) ? share / easy.length : 0);
   });
-  return { moves, complexity, depth: result.depth };
+  return { moves, complexity, depth: result.depth, trivial };
 }
 function pickCandidate(moves, random = Math.random) {
   let threshold = random();
@@ -6489,17 +6587,21 @@ class Engine {
   start() {
     this.dispose();
     try {
-      const wasm = URL.createObjectURL(
-        new Blob([embeddedBytes('sf-wasm')], { type: 'application/wasm' }),
-      );
+      const wasmB64 = document.getElementById('sf-wasm').textContent.trim();
+      const wasm = 'rochade-engine.wasm';
+      // Aus file://-Seiten schlägt fetch() auf Blob-URLs fehl. Deshalb liefert der Worker
+      // die WASM-Bytes selbst aus und fängt nur diesen einen Abruf ab.
       const wrapper =
+        'const __b=Uint8Array.from(atob(' + JSON.stringify(wasmB64) + '),c=>c.charCodeAt(0));\n' +
+        'const __f=self.fetch.bind(self);\n' +
+        'self.fetch=(u,o)=>String(u).includes("rochade-engine.wasm")?Promise.resolve(new Response(__b,{headers:{"Content-Type":"application/wasm"}})):__f(u,o);\n' +
         'if (!WebAssembly.instantiateStreaming) WebAssembly.instantiateStreaming = async (r,i) => WebAssembly.instantiate(await (await r).arrayBuffer(),i);\n';
       const js = URL.createObjectURL(
         new Blob([wrapper, document.getElementById('sf-loader').textContent], {
           type: 'text/javascript',
         }),
       );
-      this.urls = [wasm, js];
+      this.urls = [js];
       this.worker = new Worker(js + '#' + encodeURIComponent(wasm));
       this.worker.onmessage = (event) => {
         if (typeof event.data === 'string') this.line(event.data.trim());
@@ -6657,6 +6759,75 @@ class Engine {
     drag = null,
     suppressClick = false;
   const files = 'abcdefgh';
+  let modelFen = '',
+    showArrows = true,
+    learnOn = false,
+    profile = newProfile();
+  try {
+    const saved = JSON.parse(localStorage.getItem('rochade.learn') || 'null');
+    if (saved && validProfile(saved.profile)) profile = saved.profile;
+    learnOn = Boolean(saved?.on);
+    showArrows = localStorage.getItem('rochade.arrows') !== '0';
+  } catch {}
+  function saveLearn() {
+    try {
+      localStorage.setItem('rochade.learn', JSON.stringify({ on: learnOn, profile }));
+      localStorage.setItem('rochade.arrows', showArrows ? '1' : '0');
+    } catch {}
+  }
+  function showLearn() {
+    $('learnOn').checked = learnOn;
+    $('showArrows').checked = showArrows;
+    $('learnReset').hidden = profile.n === 0;
+    $('learnInfo').textContent =
+      (learnOn ? 'Gelernt aus ' + profile.n + (profile.n === 1 ? ' Zug. ' : ' Zügen. ') : '') +
+      'Lernt aus Zügen, die du selbst eingibst – nicht aus Zügen, die du über einen Vorschlag spielst.' +
+      (learnOn && profile.n < 12 ? ' Der Einfluss wächst in den ersten 12 Zügen.' : '');
+  }
+  function arrow(from, to, color, width, opacity) {
+    const pos = (sq) => {
+      const col = files.indexOf(sq[0]),
+        row = Number(sq[1]);
+      return [(flipped ? 7 - col : col) + 0.5, (flipped ? row - 1 : 8 - row) + 0.5];
+    };
+    const [x1, y1] = pos(from),
+      [x2, y2] = pos(to);
+    const dx = x2 - x1,
+      dy = y2 - y1,
+      len = Math.hypot(dx, dy),
+      ux = dx / len,
+      uy = dy / len;
+    const head = 0.34 + width * 1.2,
+      hw = width * 1.9,
+      sx = x1 + ux * 0.18,
+      sy = y1 + uy * 0.18,
+      bx = x2 - ux * head - ux * 0.05,
+      by = y2 - uy * head - uy * 0.05,
+      tx = x2 - ux * 0.05,
+      ty = y2 - uy * 0.05;
+    return (
+      '<g opacity="' + opacity + '" fill="' + color + '" stroke="' + color + '">' +
+      '<line x1="' + sx + '" y1="' + sy + '" x2="' + bx + '" y2="' + by +
+      '" stroke-width="' + width + '" stroke-linecap="round"/>' +
+      '<polygon stroke="none" points="' + tx + ',' + ty + ' ' +
+      (bx - uy * hw) + ',' + (by + ux * hw) + ' ' +
+      (bx + uy * hw) + ',' + (by - ux * hw) + '"/></g>'
+    );
+  }
+  function drawArrows() {
+    const svg = $('arrows');
+    if (!svg) return;
+    if (!showArrows || !model || !chosen || terminal || modelFen !== line.game.fen()) {
+      svg.innerHTML = '';
+      return;
+    }
+    const alts = model.moves
+      .filter((c) => c !== chosen && c.probability > 0)
+      .slice(0, expanded ? 7 : 2);
+    svg.innerHTML =
+      alts.map((c) => arrow(c.code.slice(0, 2), c.code.slice(2, 4), '#2f6fdd', 0.12, 0.5)).join('') +
+      arrow(chosen.code.slice(0, 2), chosen.code.slice(2, 4), '#e8890c', 0.17, 0.92);
+  }
   const engine = new Engine(
     (status) => {
       $('engineStatus').textContent = status;
@@ -6721,6 +6892,7 @@ class Engine {
         );
       }
     $('board').innerHTML = html.join('');
+    drawArrows();
     $('evalMeter').classList.toggle('flipped', flipped);
   }
   function history() {
@@ -6842,8 +7014,13 @@ class Engine {
   function updateModel() {
     if (!raw) return;
     try {
-      model = evaluateCandidates(raw, line.game.fen(), legal, previous, settings);
+      model = evaluateCandidates(raw, line.game.fen(), legal, previous, {
+        ...settings,
+        learn: learnOn ? profile : null,
+      });
+      modelFen = line.game.fen();
       chosen = pickCandidate(model.moves);
+      drawArrows();
       renderSuggestions();
       setMeter(model.moves[0].score);
     } catch {
@@ -6927,16 +7104,28 @@ class Engine {
           '</button>';
     }
     $('suggestions').innerHTML = html;
+    drawArrows();
   }
-  function play(input) {
+  function play(input, human = true) {
     if (terminal) {
       tell(terminal);
       return false;
     }
+    // Nur selbst eingegebene Züge zählen als menschliche Beobachtung.
+    const snapshot =
+      human && learnOn && model && modelFen === line.game.fen() ? model : null;
     try {
       line.play(input);
     } catch {
       return false;
+    }
+    if (snapshot) {
+      const next = learnFromMove(snapshot, line.moves[line.cursor - 1]?.code, profile);
+      if (next) {
+        profile = next;
+        saveLearn();
+        showLearn();
+      }
     }
     $('moveInput').value = '';
     $('notice').textContent = '';
@@ -7105,8 +7294,8 @@ class Engine {
   $('suggestions').onclick = (event) => {
     const b = event.target.closest('button');
     if (!b || !chosen) return;
-    if (b.hasAttribute('data-play')) play(moveObject(chosen.code));
-    if (b.dataset.code) play(moveObject(b.dataset.code));
+    if (b.hasAttribute('data-play')) play(moveObject(chosen.code), false);
+    if (b.dataset.code) play(moveObject(b.dataset.code), false);
     if (b.hasAttribute('data-expand')) {
       expanded = !expanded;
       renderSuggestions();
@@ -7149,6 +7338,7 @@ class Engine {
       raw = model = chosen = null;
       engine.request(null);
       $('reroll').disabled = true;
+      drawArrows();
       $('suggestions').innerHTML =
         '<div class="loading"><span class="spinner"></span>Spielstärke wird angepasst …</div>';
       setMeter(null);
@@ -7174,6 +7364,24 @@ class Engine {
     };
   range($('elo'));
   range($('errors'));
+  $('showArrows').onchange = () => {
+    showArrows = $('showArrows').checked;
+    saveLearn();
+    drawArrows();
+  };
+  $('learnOn').onchange = () => {
+    learnOn = $('learnOn').checked;
+    saveLearn();
+    showLearn();
+    updateModel();
+  };
+  $('learnReset').onclick = () => {
+    profile = newProfile();
+    saveLearn();
+    showLearn();
+    updateModel();
+  };
+  showLearn();
   function setData(format) {
     dataFormat = format;
     document.querySelectorAll('[data-format]').forEach((b) => {
